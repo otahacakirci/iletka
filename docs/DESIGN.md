@@ -249,8 +249,54 @@ erDiagram
 | `uq_attempt_delivery_number` | `delivery_attempt (delivery_id, attempt_number)` | Unique | Guarantees unique sequential `attempt_number` per delivery; leading column `delivery_id` serves attempt hydration (`WHERE delivery_id = ANY($1) ORDER BY attempt_number ASC`). |
 
 ## 4. Delivery State Machine
-* **States:** `PENDING` → `SUCCEEDED` | `FAILED` | `SKIPPED`
-* **Note on SKIPPED:** If an endpoint is manually disabled, the delivery status is set to `SKIPPED`, and **no** `delivery_attempt` record is created.
+
+Deliveries start in `PENDING` (when an active matching endpoint is enabled) or directly in `SKIPPED` (when the endpoint is manually disabled). State transitions occur outside the HTTP call's network I/O so database connections are never held open during subscriber calls.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : Ingest fan-out (endpoint enabled)
+    [*] --> SKIPPED : Ingest fan-out (endpoint disabled)
+
+    PENDING --> SUCCEEDED : HTTP 2xx received
+    PENDING --> FAILED : Non-2xx / Timeout / Redirect / SSRF blocked
+    PENDING --> SKIPPED : Endpoint disabled or deleted before dispatch (v0.2)
+    FAILED --> PENDING : Manual redelivery requested (v0.2)
+
+    SUCCEEDED --> [*]
+    SKIPPED --> [*]
+    FAILED --> [*] : Terminal in v0.1
+```
+
+### 4.1 State Transitions
+
+| Source State | Event / Condition | Target State | Triggered By | Version |
+|---|---|---|---|---|
+| `[*]` (New) | Message ingested and matching active endpoint has `disabled = false` | `PENDING` | Ingest service (`POST /messages`) | `v0.1` |
+| `[*]` (New) | Message ingested and matching active endpoint has `disabled = true` | `SKIPPED` | Ingest service (`POST /messages`) | `v0.1` |
+| `PENDING` | Outgoing HTTP call returns `2xx` | `SUCCEEDED` | Sync dispatcher (`v0.1`) / Async worker (`v0.2`) | `v0.1` |
+| `PENDING` | Outgoing HTTP call fails (`3xx`, `4xx`, `5xx`, `TIMEOUT`, `NETWORK_ERROR`, `SSRF_BLOCKED`) | `FAILED` | Sync dispatcher (`v0.1`) | `v0.1` |
+| `PENDING` | Retry budget exhausted after non-`2xx` / transport failure | `FAILED` | Async worker (`v0.2`) | `(v0.2)` |
+| `PENDING` | Endpoint found `disabled = true` or `deleted_at IS NOT NULL` at dispatch time | `SKIPPED` | Async worker (`v0.2`) | `(v0.2)` |
+| `FAILED` | Operator triggers manual redelivery (`POST .../deliveries/{id}/redeliver`) | `PENDING` | Redelivery API (`v0.2`) | `(v0.2)` |
+
+### 4.2 Design Decisions & Guardrails
+
+* **Why `SKIPPED` is created directly (not `PENDING → SKIPPED`) in v0.1:**
+  * At ingest fan-out time, if `endpoint.disabled == true`, the `delivery` row is inserted directly with `status = 'SKIPPED'` and **no** `delivery_attempt` row is created.
+  * Direct creation avoids polling/contaminating the `idx_delivery_pending` partial index, skips a pointless `INSERT (PENDING)` + `UPDATE (SKIPPED)` round-trip, and guarantees a crash right after commit never leaves a disabled endpoint's delivery stranded in `PENDING`.
+  * The `PENDING → SKIPPED` transition only applies in `(v0.2)` when an endpoint is disabled or soft-deleted *between* async ingest commit and worker dequeue.
+* **Terminal States:**
+  * In **v0.1**, `SUCCEEDED`, `SKIPPED`, and `FAILED` are all **terminal** — once a delivery leaves `PENDING`, it never transitions again.
+  * In **(v0.2)**, `SUCCEEDED` and `SKIPPED` remain permanently terminal; only `FAILED` can be re-opened to `PENDING` via explicit manual redelivery.
+* **Forbidden Transitions & Enforcement in Code:**
+  * **Forbidden in v0.1:** Any transition out of `SUCCEEDED`, `SKIPPED`, or `FAILED` (e.g., `SUCCEEDED → FAILED`, `SKIPPED → PENDING`, `FAILED → SUCCEEDED`), and inserting a delivery directly as `SUCCEEDED` or `FAILED`.
+  * **Code-level guard:** `DeliveryStatus.canTransitionTo(target)` validates allowed transitions in the domain entity (`markSucceeded()`, `markFailed()`, `markSkipped()`), throwing `IllegalStateException` on illegal transitions.
+  * **Database-level guard:** Every status update uses an atomic conditional update (`UPDATE delivery SET status = :next, updated_at = now() WHERE id = :id AND status = 'PENDING'`) and asserts `affectedRows == 1`, preventing concurrent or stale writes from overwriting a terminal state. A `CHECK` constraint enforces valid enum values.
+* **Post-HTTP DB Update Failure (Split-Brain Edge Case):**
+  * Because HTTP calls run outside database transactions (§1.1), a `2xx` HTTP response can succeed right before the subsequent `INSERT delivery_attempt` + `UPDATE delivery SET status = 'SUCCEEDED'` transaction fails (e.g., DB outage or process crash).
+  * **Receiver state:** Already received and processed the `POST` request with `webhook-id: msg_<uuidv7>`.
+  * **Database state:** `delivery.status` remains `PENDING` with **0** `delivery_attempt` rows.
+  * **v0.1 vs v0.2 impact:** In **v0.1**, the record stays `PENDING` (visible via `GET .../deliveries`). In **(v0.2)**, the dispatcher picks up the `PENDING` row and re-sends the request with the **same `webhook-id`**, producing at-least-once delivery; idempotent receivers deduplicate via `webhook-id` (see §6).
 
 ## 5. API Contract (v0.1)
 
@@ -296,6 +342,8 @@ erDiagram
 | Endpoint is manually disabled | Delivery is marked `SKIPPED`. | **No** `delivery_attempt` row is created. |
 | DNS Rebinding attack | Blocked. Allowlist validation happens at delivery time upon DNS resolution. | |
 | Two concurrent requests create the 3rd and 4th endpoint for the same app | Parent `application` row is locked (`SELECT ... FOR UPDATE`) before counting and inserting. One request succeeds (`201`), the other fails with `422`. | Concurrent test with 2 existing endpoints: one `201`, one `422`, and exactly 3 endpoints in DB. |
+| Flood of concurrent `POST /messages` requests in demo mode (no rate limit) | **Accepted risk until February (v0.2):** Each synchronous ingest can hold a server thread for up to ~21 s, so a few hundred concurrent requests can exhaust threads and stall the service. Resolved in v0.2 via async dispatch and rate limiting. | Accepted risk for v0.1; no rate-limit verification until v0.2. |
+| HTTP `2xx` succeeds, then post-delivery `UPDATE delivery SET status` / `INSERT delivery_attempt` fails | Receiver already processed the request (`webhook-id: msg_<uuidv7>`). DB still shows `delivery.status = 'PENDING'` with 0 `delivery_attempt` rows. In v0.1 it stays `PENDING`; in v0.2 the dispatcher re-sends with the same `webhook-id` (at-least-once delivery; receiver deduplicates). | Fault-injection test where DB throws on status-update TX after mock HTTP `200`: receiver got 1 request, DB row stays `PENDING` with 0 attempts. |
 
 ## 7. Open Questions
 
@@ -307,6 +355,7 @@ erDiagram
 * **OQ-6 — Response Body Exposure (Full-Read SSRF Defense):** In demo mode, `responseBody` is only returned for built-in internal demo receivers. Should authenticated self-hosted API calls (`GET .../deliveries`) also omit `responseBody` by default (opt-in flag or DB-only) so that an allowlist misconfiguration never becomes a full-read SSRF?
 
 ## Changelog
+* **2026-12-01:** Expanded §4 Delivery State Machine (`stateDiagram-v2`, transition table with `v0.1` vs `(v0.2)` markers, direct `SKIPPED` rationale, terminal/forbidden transition guards, and post-HTTP DB failure scenario in §4 and §6).
 * **2026-12-01:** Added §3 Domain Model (5-entity Mermaid `erDiagram`, column/immutability specs, cardinality & soft-delete policy resolving OQ-5, `TEXT[]` filter_types decision, uniqueness constraints and query-mapped indexes).
 * **2026-12-01:** Fixed fail-open demo auth (explicit `ILETKA_DEMO_MODE=true` + fail-fast startup + per-endpoint policy), specified `X-Event-Type` header for raw payload preservation, corrected v0.1 idempotency story, restricted `responseBody` exposure and added OQ-6.
 * **2026-12-01:** Restructured scope decisions, added What If section (including concurrent endpoint cap), added §2 Actors & User Stories, resolved OQ-1 and OQ-2, aligned §5 API contract.
