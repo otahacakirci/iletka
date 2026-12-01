@@ -45,15 +45,15 @@
      * Exceeding 3 endpoints for the app, providing an invalid URL, or targeting a disallowed host returns `422 Unprocessable Entity` with an RFC 9457 `application/problem+json` body.
 
 2. **Publish an event and get a trackable ID**
-   * *As an event-sending developer, I want to publish a JSON event with an `eventType` and immediately receive a server-generated message ID, so that I can correlate my application logs with outgoing webhook deliveries.*
+   * *As an event-sending developer, I want to publish a raw JSON event with an `X-Event-Type` header and immediately receive a server-generated message ID, so that I can correlate my application logs with outgoing webhook deliveries without payload re-serialization.*
    * **Acceptance criteria:**
-     * `POST /api/v1/apps/{appId}/messages` with `Content-Type: application/json` and valid JSON (≤ 256 KB) returns `202 Accepted` containing `id` (`msg_<uuidv7>`).
-     * Invalid JSON returns `400`, payloads > 256 KB return `413`, and non-JSON `Content-Type` returns `415`, each as `application/problem+json`.
+     * `POST /api/v1/apps/{appId}/messages` with `Content-Type: application/json`, a valid `X-Event-Type` header (`^[a-zA-Z0-9\-_.]+$`, max 256 chars), and valid JSON body (≤ 256 KB) returns `202 Accepted` containing `id` (`msg_<uuidv7>`).
+     * Missing/invalid `X-Event-Type` or invalid JSON returns `400`, payloads > 256 KB return `413`, and non-JSON `Content-Type` returns `415`, each as `application/problem+json`.
 
 3. **Inspect delivery status and failure details**
    * *As an event-sending developer, I want to query the delivery log and attempt details for a published message, so that I can verify whether each subscriber succeeded, failed, or was skipped.*
    * **Acceptance criteria:**
-     * `GET /api/v1/apps/{appId}/messages/{messageId}/deliveries` returns `200 OK` with each delivery's `status` (`SUCCEEDED`, `FAILED`, or `SKIPPED`) and `attempts` (HTTP status code, failure reason, and response body truncated to 4 KB).
+     * `GET /api/v1/apps/{appId}/messages/{messageId}/deliveries` returns `200 OK` with each delivery's `status` (`SUCCEEDED`, `FAILED`, or `SKIPPED`) and `attempts` (HTTP status code and failure reason; see OQ-6 regarding `responseBody` exposure).
      * Querying a non-existent `appId` or `messageId` returns `404 Not Found` (`application/problem+json`).
 
 4. **Manually pause a broken endpoint**
@@ -70,11 +70,11 @@
 ### 2.2 Endpoint Owner (Subscriber)
 *Operates the HTTP receiver that consumes webhook events dispatched by `iletka`.*
 
-1. **Deduplicate repeated deliveries via `webhook-id`**
-   * *As an endpoint owner, I want every incoming webhook request to include a stable `webhook-id` and `webhook-timestamp` header, so that I can deduplicate repeated deliveries idempotently (from manual re-sends in v0.1 or retries in v0.2).*
+1. **Prepare for idempotent deduplication via `webhook-id`**
+   * *As an endpoint owner, I want every incoming webhook request to include a stable `webhook-id` and `webhook-timestamp` header alongside the exact raw payload, so that my receiver is ready for idempotent deduplication when retries and redelivery arrive in v0.2.*
    * **Acceptance criteria:**
-     * Every outgoing request includes `webhook-id` (`msg_<uuidv7>`), `webhook-timestamp` (Unix epoch seconds), and `User-Agent: iletka/0.1`.
-     * The raw JSON request body matches the ingested payload byte-for-byte.
+     * Every outgoing request includes `webhook-id` (`msg_<uuidv7>`), `webhook-timestamp` (Unix epoch seconds), and `User-Agent: iletka/0.1`, and delivers the ingested raw JSON payload byte-for-byte.
+     * **Honest v0.1 limitation:** `iletka` does **not** retry or support manual redelivery in v0.1, so it never produces duplicate deliveries on its own. If the event sender posts the same event twice, each ingest generates a new `msg_` ID and `webhook-id` cannot deduplicate sender-side duplicates; sender-side idempotency keys and retries/redelivery (which reuse `webhook-id`) arrive in `(v0.2)`.
 
 2. **Receive only subscribed event types**
    * *As an endpoint owner, I want to filter my subscription to specific `eventTypes` (or leave the list empty to receive all), so that my receiver is not flooded with unrelated events.*
@@ -95,28 +95,158 @@
      * Deferred to `(v0.3)`: outgoing requests will carry Standard Webhooks HMAC signature headers computed over the stored raw payload and `webhook-timestamp`.
 
 ### 2.3 Demo Visitor
-*Evaluates `iletka` in a public demo environment with zero setup, bounded by strict safety guardrails.*
+*Evaluates `iletka` in a public demo environment (`ILETKA_DEMO_MODE=true`) with zero setup, bounded by strict fail-closed guardrails.*
 
 1. **Send a test event and inspect outcomes in under 2 minutes**
-   * *As a demo visitor, I want to send a sample event to a pre-seeded demo application without creating an account or configuring API keys, so that I can observe `SUCCEEDED`, `FAILED`, and `SKIPPED` deliveries against internal demo receivers within 2 minutes.*
+   * *As a demo visitor, I want to send a sample event to the pre-seeded `app_demo` application without creating an account or configuring API keys, so that I can observe `SUCCEEDED`, `FAILED`, and `SKIPPED` deliveries against internal demo receivers within 2 minutes.*
    * **Acceptance criteria:**
-     * In demo mode (`ILETKA_API_KEY` unset), `POST /api/v1/apps/app_demo/messages` succeeds without an `Authorization` header and returns `202 Accepted` with `id` (`msg_<uuidv7>`).
-     * `GET /api/v1/apps/app_demo/messages/{messageId}/deliveries` returns `200 OK` listing each demo receiver's delivery status and truncated response body (≤ 4 KB).
+     * When `ILETKA_DEMO_MODE=true`, `POST /api/v1/apps/app_demo/messages` with a valid `X-Event-Type` header succeeds without an `Authorization` header and returns `202 Accepted` with `id` (`msg_<uuidv7>`).
+     * `GET /api/v1/apps/app_demo/messages/{messageId}/deliveries` returns `200 OK` listing each internal demo receiver's delivery status, HTTP status code, and failure reason; `responseBody` is **only** exposed for built-in internal demo receivers (never for non-demo hosts) to prevent full-read SSRF.
 
-2. **Blocked from using the demo as an SSRF proxy or open relay**
-   * *As a demo visitor, I want clear rejection feedback when I try to register a disallowed external or internal URL, so that I can see the SSRF and allowlist guardrails protecting the public demo (and cannot abuse it to hit arbitrary hosts).*
+2. **Prevented from mutating shared demo state or creating arbitrary apps**
+   * *As a demo visitor, I want mutation and app-creation endpoints to be forbidden without an API key, so that no visitor can delete or disable `app_demo`'s seeded endpoints or bypass the 3-endpoint cap by creating unlimited apps.*
    * **Acceptance criteria:**
-     * `POST /api/v1/apps/app_demo/endpoints` with any host outside the configured allowlist returns `422 Unprocessable Entity` (`application/problem+json`).
-     * DNS rebinding to a disallowed IP at delivery time is blocked before connecting.
+     * Unauthenticated calls to `POST /api/v1/apps`, `POST/PATCH/DELETE /api/v1/apps/app_demo/endpoints/**`, or any non-`app_demo` path return `403 Forbidden` (`application/problem+json`).
+     * Authenticated operators using `Authorization: Bearer <ILETKA_API_KEY>` retain full access to manage apps and endpoints.
 
-3. **Bounded by endpoint and payload limits on the shared demo**
-   * *As a demo visitor, I want clear error responses when I exceed the 3-endpoint cap or 256 KB payload limit, so that one visitor cannot exhaust resources on the shared demo.*
+3. **Bounded by payload and content-type limits on the shared demo**
+   * *As a demo visitor, I want clear error responses when I send oversized or malformed payloads to `app_demo`, so that one visitor cannot exhaust resources on the shared demo.*
    * **Acceptance criteria:**
-     * Attempting to create a 4th endpoint on `app_demo` (including concurrently) returns `422 Unprocessable Entity` (`application/problem+json`).
      * Sending a payload > 256 KB to `POST /api/v1/apps/app_demo/messages` returns `413 Payload Too Large` (`application/problem+json`).
+     * Sending a non-JSON `Content-Type` returns `415`, and invalid JSON or a missing/invalid `X-Event-Type` header returns `400` (`application/problem+json`).
 
 ## 3. Domain Model
-*(To be defined)*
+
+Five core entities model the `Application → Endpoint` subscription hierarchy and the `Message → Delivery → DeliveryAttempt` dispatch lifecycle. All IDs are prefixed chronological UUIDv7 strings (`app_`, `ep_`, `msg_`, `del_`, `att_`) except the pre-seeded `app_demo`.
+
+```mermaid
+erDiagram
+    APPLICATION ||--o{ ENDPOINT : "owns (0..3 active)"
+    APPLICATION ||--o{ MESSAGE : "ingests (0..*)"
+    MESSAGE ||--o{ DELIVERY : "fans out to (0..*)"
+    ENDPOINT ||--o{ DELIVERY : "targets (0..*)"
+    DELIVERY ||--o{ DELIVERY_ATTEMPT : "records (0..*)"
+
+    APPLICATION {
+        text id PK "app_<uuidv7> or app_demo"
+        text name "NOT NULL"
+        timestamptz created_at "NOT NULL, immutable"
+    }
+
+    ENDPOINT {
+        text id PK "ep_<uuidv7>"
+        text application_id FK "NOT NULL, immutable"
+        text url "NOT NULL"
+        text_array filter_types "NOT NULL, default '{}'"
+        boolean disabled "NOT NULL, default false"
+        boolean is_demo_receiver "NOT NULL, default false"
+        timestamptz created_at "NOT NULL, immutable"
+        timestamptz updated_at "NOT NULL"
+        timestamptz deleted_at "NULL (soft delete)"
+    }
+
+    MESSAGE {
+        text id PK "msg_<uuidv7>"
+        text application_id FK "NOT NULL, immutable"
+        text event_type "NOT NULL, immutable"
+        text payload "NOT NULL, raw JSON text, immutable"
+        timestamptz created_at "NOT NULL, immutable"
+    }
+
+    DELIVERY {
+        text id PK "del_<uuidv7>"
+        text message_id FK "NOT NULL, immutable"
+        text endpoint_id FK "NOT NULL, immutable"
+        text status "NOT NULL (PENDING|SUCCEEDED|FAILED|SKIPPED)"
+        timestamptz created_at "NOT NULL, immutable"
+        timestamptz updated_at "NOT NULL"
+    }
+
+    DELIVERY_ATTEMPT {
+        text id PK "att_<uuidv7>"
+        text delivery_id FK "NOT NULL, immutable"
+        smallint attempt_number "NOT NULL, >= 1, immutable"
+        smallint http_status "NULL if network/timeout error, immutable"
+        text error_code "NULL on 2xx (TIMEOUT|REDIRECT|HTTP_ERROR|NETWORK_ERROR|SSRF_BLOCKED), immutable"
+        text response_body "NULL, truncated <= 4 KB, immutable"
+        integer duration_ms "NOT NULL, >= 0, immutable"
+        timestamptz attempted_at "NOT NULL, immutable"
+    }
+```
+
+### 3.1 Entity Definitions & Immutability
+
+| Entity | Column | PostgreSQL Type | Nullable | Mutable after insert? | Notes |
+|---|---|---|---|---|---|
+| **`application`** | `id` | `TEXT` (PK) | No | No | `app_<uuidv7>` (or `app_demo` in demo mode). |
+| | `name` | `VARCHAR(128)` | No | Yes | Human-readable application name. |
+| | `created_at` | `TIMESTAMPTZ` | No | No | Server UTC timestamp (`DEFAULT now()`). |
+| **`endpoint`** | `id` | `TEXT` (PK) | No | No | `ep_<uuidv7>`. |
+| | `application_id` | `TEXT` (FK → `application.id`) | No | No | Parent app; locked with `SELECT ... FOR UPDATE` on insert to enforce 3-endpoint cap. |
+| | `url` | `TEXT` | No | Yes (`PATCH`) | Target HTTPS/HTTP URL (allowlist-validated). |
+| | `filter_types` | `TEXT[]` | No | Yes (`PATCH`) | `DEFAULT '{}'`. Empty array subscribes to all event types. |
+| | `disabled` | `BOOLEAN` | No | Yes (`PATCH`) | `DEFAULT false`. When `true`, matching deliveries become `SKIPPED`. |
+| | `is_demo_receiver` | `BOOLEAN` | No | No | `DEFAULT false`. `true` only for seeded internal demo receivers (gates `responseBody` exposure in demo mode). |
+| | `created_at` | `TIMESTAMPTZ` | No | No | Creation timestamp. |
+| | `updated_at` | `TIMESTAMPTZ` | No | Yes | Updated on `PATCH` or soft delete. |
+| | `deleted_at` | `TIMESTAMPTZ` | Yes | Yes (`DELETE`) | `NULL` while active; set on soft delete (OQ-5). |
+| **`message`** | `id` | `TEXT` (PK) | No | **Entire row immutable** | `msg_<uuidv7>`; sent as `webhook-id` header. |
+| | `application_id` | `TEXT` (FK → `application.id`) | No | No | Owning application. |
+| | `event_type` | `VARCHAR(256)` | No | No | Validated against `^[a-zA-Z0-9\-_.]+$` from `X-Event-Type`. |
+| | `payload` | `TEXT` | No | No | Raw UTF-8 JSON stored byte-for-byte (not `JSONB`) for v0.3 HMAC signing; ≤ 256 KB. |
+| | `created_at` | `TIMESTAMPTZ` | No | No | Ingest timestamp. |
+| **`delivery`** | `id` | `TEXT` (PK) | No | No | `del_<uuidv7>`. |
+| | `message_id` | `TEXT` (FK → `message.id`) | No | No | Source message. |
+| | `endpoint_id` | `TEXT` (FK → `endpoint.id`) | No | No | Target endpoint. |
+| | `status` | `VARCHAR(16)` | No | Yes | `CHECK (status IN ('PENDING','SUCCEEDED','FAILED','SKIPPED'))`. Transitions only from `PENDING` in v0.1. |
+| | `created_at` | `TIMESTAMPTZ` | No | No | Fan-out creation timestamp. |
+| | `updated_at` | `TIMESTAMPTZ` | No | Yes | Updated when status transitions out of `PENDING`. |
+| **`delivery_attempt`** | `id` | `TEXT` (PK) | No | **Entire row immutable** | `att_<uuidv7>`. Append-only audit log. |
+| | `delivery_id` | `TEXT` (FK → `delivery.id`) | No | No | Parent delivery. |
+| | `attempt_number` | `SMALLINT` | No | No | `CHECK (attempt_number >= 1)`. Always `1` in v0.1; increments in v0.2 retries/redelivery. |
+| | `http_status` | `SMALLINT` | Yes | No | Response HTTP status code (`NULL` if connection failed, timed out, or blocked by SSRF check). |
+| | `error_code` | `VARCHAR(32)` | Yes | No | `NULL` on `2xx`; otherwise `TIMEOUT`, `REDIRECT`, `HTTP_ERROR`, `NETWORK_ERROR`, or `SSRF_BLOCKED`. |
+| | `response_body` | `TEXT` | Yes | No | First ≤ 4 KB of subscriber response body (`NULL` if no response received). |
+| | `duration_ms` | `INTEGER` | No | No | `CHECK (duration_ms >= 0)`. End-to-end attempt latency in milliseconds. |
+| | `attempted_at` | `TIMESTAMPTZ` | No | No | Timestamp when the HTTP request was initiated (matches `webhook-timestamp`). |
+
+### 3.2 Relationships, Cardinalities & Deletion Behavior (OQ-5 Decision)
+
+| Relationship | Cardinality | Foreign Key & `ON DELETE` | Rationale & Behavior |
+|---|---|---|---|
+| `application → endpoint` | `1 : 0..3` (active) | `endpoint.application_id` (`ON DELETE RESTRICT`) | Max 3 active (`deleted_at IS NULL`) endpoints per app, enforced transactionally via `SELECT ... FOR UPDATE` on `application`. |
+| `application → message` | `1 : 0..*` | `message.application_id` (`ON DELETE RESTRICT`) | Applications with historical messages cannot be hard-deleted accidentally. |
+| `message → delivery` | `1 : 0..*` | `delivery.message_id` (`ON DELETE RESTRICT`) | `0` deliveries if no active endpoint matches `event_type`; up to `3` in v0.1. Audit history is preserved. |
+| `endpoint → delivery` | `1 : 0..*` | `delivery.endpoint_id` (`ON DELETE RESTRICT`) | **Soft delete on `endpoint` (OQ-5):** `DELETE /apps/{appId}/endpoints/{endpointId}` sets `deleted_at = now()` instead of removing the row. |
+| `delivery → delivery_attempt` | `1 : 0..*` | `delivery_attempt.delivery_id` (`ON DELETE RESTRICT`) | `0` attempts when `PENDING` or `SKIPPED`; `1` in v0.1 when `SUCCEEDED`/`FAILED`; `1..N` in v0.2 with retries/redelivery. |
+
+* **Why Soft Delete for Endpoints (OQ-5):**
+  * Hard-deleting with `ON DELETE CASCADE` would wipe historical `delivery` and `delivery_attempt` logs (violating F8).
+  * Hard-deleting with `ON DELETE SET NULL` would erase which endpoint a historical delivery targeted.
+  * Soft-deleting (`deleted_at = now()`) preserves the full audit trail, immediately frees a slot under the 3-endpoint cap (`WHERE deleted_at IS NULL`), excludes the endpoint from future fan-outs, and safely handles any `PENDING` deliveries left by a crash (the v0.2 dispatcher checks `endpoint.deleted_at IS NOT NULL` and transitions them to `SKIPPED`).
+  * Subsequent `GET`, `PATCH`, or `DELETE` calls against a soft-deleted endpoint return `404 Not Found`.
+  * Nightly demo resets use `TRUNCATE application CASCADE` out-of-band.
+
+### 3.3 Filter Types Storage Decision (`TEXT[]` vs Join Table)
+
+* **Decision:** Store `filter_types` as a PostgreSQL array column (`TEXT[] NOT NULL DEFAULT '{}'`) directly on `endpoint`.
+* **Rationale:**
+  1. **Zero extra joins on the hot path:** Ingest fan-out loads all active endpoints for an app (`SELECT * FROM endpoint WHERE application_id = $1 AND deleted_at IS NULL` — at most 3 rows in v0.1). Keeping `filter_types` inline avoids a join or N+1 query on every message.
+  2. **Clean empty-set semantics:** `'{}'` unambiguously means "receive all event types" without nullable columns or missing-row checks.
+  3. **Atomic updates:** `PATCH /endpoints/{id}` replaces the filter list in a single-row `UPDATE` instead of diffing/deleting/inserting rows in a join table.
+  4. **Future-proof indexing:** If a later version removes the 3-endpoint cap and needs DB-side filtering across thousands of endpoints, PostgreSQL supports a `GIN` index directly on `TEXT[]` (`filter_types @> ARRAY[$1]`) without a schema migration.
+
+### 3.4 Uniqueness Constraints & Indexes
+
+| Name | Table & Definition | Type | Rationale / Query Served |
+|---|---|---|---|
+| `idx_endpoint_app_active` | `endpoint (application_id) WHERE deleted_at IS NULL` | Partial B-tree | Serves active endpoint listing, 3-endpoint cap `COUNT(*)`, and message fan-out (`WHERE application_id = $1 AND deleted_at IS NULL`). |
+| `uq_endpoint_app_url_active` | `endpoint (application_id, url) WHERE deleted_at IS NULL` | Partial Unique | Prevents registering the exact same URL twice on one app while still allowing re-registration after soft delete (duplicate → `422`). |
+| `idx_message_app_created` | `message (application_id, created_at DESC)` | B-tree | Serves chronological message listing per app (`WHERE application_id = $1 ORDER BY created_at DESC LIMIT $2`) and app-scoped message lookups. |
+| `uq_delivery_message_endpoint` | `delivery (message_id, endpoint_id)` | Unique | Enforces at most one delivery per `(message, endpoint)` pair; leading column `message_id` also serves `GET /apps/{appId}/messages/{messageId}/deliveries`. |
+| `idx_delivery_endpoint_created` | `delivery (endpoint_id, created_at DESC)` | B-tree | Serves per-endpoint delivery history queries (`WHERE endpoint_id = $1 ORDER BY created_at DESC LIMIT $2`). |
+| `idx_delivery_pending` | `delivery (created_at) WHERE status = 'PENDING'` | Partial B-tree | Serves crash recovery and v0.2 dispatcher polling (`WHERE status = 'PENDING' ORDER BY created_at ASC FOR UPDATE SKIP LOCKED`); stays near-empty once deliveries complete. |
+| `uq_attempt_delivery_number` | `delivery_attempt (delivery_id, attempt_number)` | Unique | Guarantees unique sequential `attempt_number` per delivery; leading column `delivery_id` serves attempt hydration (`WHERE delivery_id = ANY($1) ORDER BY attempt_number ASC`). |
 
 ## 4. Delivery State Machine
 * **States:** `PENDING` → `SUCCEEDED` | `FAILED` | `SKIPPED`
@@ -126,12 +256,16 @@
 
 * Base path `/api/v1`.
 * Error bodies use RFC 9457 ProblemDetail (`application/problem+json`).
-* **Authentication (OQ-1 decision):** Optional static Bearer token via `ILETKA_API_KEY`. When set, all `/api/v1/**` endpoints require `Authorization: Bearer <token>` (missing/invalid → `401 Unauthorized` ProblemDetail). When unset (demo mode), `/api/v1/**` is open and protected by the strict URL allowlist, 3-endpoint cap, 256 KB payload cap, and nightly reset.
+* **Authentication & Fail-Closed Demo Mode (OQ-1 decision):**
+  * **Default (Fail-Closed):** `ILETKA_API_KEY` is required on startup. If `ILETKA_API_KEY` is missing/blank and `ILETKA_DEMO_MODE` is not explicitly set to `true`, the application **refuses to start**. When running normally, all `/api/v1/**` endpoints require `Authorization: Bearer <token>` (missing/invalid → `401 Unauthorized` ProblemDetail).
+  * **Explicit Demo Mode (`ILETKA_DEMO_MODE=true`):** Unauthenticated visitors are strictly limited to `app_demo` with the following per-endpoint policy (requests with a valid `Authorization: Bearer <ILETKA_API_KEY>` bypass demo restrictions):
+    * **Allowed without auth (only for `app_demo`):** `GET /apps/app_demo`, `GET /apps/app_demo/endpoints`, `GET /apps/app_demo/endpoints/{endpointId}`, `POST /apps/app_demo/messages`, `GET /apps/app_demo/messages/{messageId}/deliveries`.
+    * **Forbidden (`403 Forbidden` ProblemDetail) without auth:** `POST /apps`, `POST/PATCH/DELETE /apps/app_demo/endpoints/**`, and any route targeting an `appId != app_demo`.
 
 ### 5.1 Applications (OQ-2 decision)
-* `POST /apps`: `201 Created` (returns generated `id` with `app_` prefix and `name`).
+* `POST /apps`: `201 Created` (returns generated `id` with `app_` prefix and `name`). Requires `ILETKA_API_KEY` even in demo mode.
 * `GET /apps/{appId}`: `200 OK` or `404 Not Found`.
-* A pre-seeded demo application (`app_demo`) is created on startup/migration so demo visitors can send events immediately without creating an app first.
+* A pre-seeded demo application (`app_demo`) with internal demo receiver endpoints is created on startup/migration when `ILETKA_DEMO_MODE=true` so demo visitors can send events immediately without creating an app first.
 
 ### 5.2 Endpoints
 * `POST /apps/{appId}/endpoints`: `201 Created` (returns ID). Errors: `422` (Limit exceeded, invalid URL, unallowed host).
@@ -139,9 +273,12 @@
 
 ### 5.3 Messages (Ingest) & Delivery Logs
 * `POST /apps/{appId}/messages`: `202 Accepted` (returns generated `id`).
+  * **Event Type Transport (`X-Event-Type` header):** `eventType` is passed as the required HTTP header `X-Event-Type` (`^[a-zA-Z0-9\-_.]+$`, max 256 chars), while the HTTP body is the **raw JSON payload** itself.
+    * *Rationale:* Using a JSON envelope (`{eventType, payload}`) would require parsing and re-serializing `payload` with Jackson, breaking byte-for-byte payload preservation needed for v0.3 HMAC signatures. A query parameter would leak event types into access logs and proxy caches. A dedicated header keeps the request body untouched (validated as well-formed JSON and stored verbatim as `TEXT`).
   * **Rationale for 202:** Although v0.1 processes deliveries synchronously (taking up to ~21s if receivers timeout), we return `202 Accepted` to maintain the exact API contract for v0.2, where the ingest process will become fully asynchronous.
-  * Errors: `400` (Invalid JSON), `413` (> 256 KB limit), `415` (Not JSON).
-* `GET /apps/{appId}/messages/{messageId}/deliveries`: `200 OK` (returns deliveries with `status` and `attempts`, including HTTP status code, failure reason, and response body truncated to 4 KB). Non-existent ID → `404`.
+  * Errors: `400` (Missing/invalid `X-Event-Type` or invalid JSON), `413` (> 256 KB limit), `415` (Not JSON).
+* `GET /apps/{appId}/messages/{messageId}/deliveries`: `200 OK` (returns deliveries with `status` and `attempts`, including HTTP status code and failure reason). Non-existent ID → `404`.
+  * **Response Body Exposure (SSRF Defense-in-Depth):** `delivery_attempt.response_body` is stored truncated at 4 KB in the DB. In demo mode, `responseBody` is only included in API responses for built-in internal demo receivers (omitted for any other host) to avoid turning an allowlist misconfiguration into a full-read SSRF (see OQ-6).
 
 ### 5.4 Outgoing Delivery Request
 * Headers: `webhook-id`, `webhook-timestamp` (Unix epoch seconds), `User-Agent: iletka/0.1`.
@@ -162,11 +299,14 @@
 
 ## 7. Open Questions
 
-* ~~**OQ-1 — Authentication:**~~ **Resolved:** Optional static Bearer token via `ILETKA_API_KEY`. When set, `/api/v1/**` requires `Authorization: Bearer <token>` (`401` on failure). When unset (demo mode), the API is open and bounded by the strict URL allowlist, 3-endpoint cap, 256 KB payload cap, and nightly reset.
-* ~~**OQ-2 — Application Creation:**~~ **Resolved:** Minimal `POST /api/v1/apps` + `GET /api/v1/apps/{appId}` endpoints for developers, plus a pre-seeded `app_demo` application on startup/migration for demo visitors. Full multi-tenant auth/ownership is deferred to later versions.
+* ~~**OQ-1 — Authentication:**~~ **Resolved (fail-closed):** `ILETKA_API_KEY` is mandatory on startup unless `ILETKA_DEMO_MODE=true` is explicitly set (otherwise the app refuses to boot). In demo mode, unauthenticated visitors are strictly limited to `app_demo` read + message ingest endpoints (`POST /apps` and all endpoint mutations return `403`).
+* ~~**OQ-2 — Application Creation:**~~ **Resolved:** Minimal `POST /api/v1/apps` + `GET /api/v1/apps/{appId}` endpoints (always requiring `ILETKA_API_KEY`), plus a pre-seeded `app_demo` application when `ILETKA_DEMO_MODE=true`. Full multi-tenant auth/ownership is deferred to later versions.
 * **OQ-3 — Log Retention:** GitHub keeps 3 days. Demo data is already reset nightly. Does v0.1 need a separate retention policy?
 * **OQ-4 — Ping Event:** Should a ping event be sent on registration? Deferred to v0.3 with signing?
-* **OQ-5 — Endpoint deletion:** Can an endpoint with `PENDING` deliveries be deleted? Soft delete or cascade?
+* ~~**OQ-5 — Endpoint deletion:**~~ **Resolved:** Soft delete (`endpoint.deleted_at = now()`) with `ON DELETE RESTRICT` on `delivery.endpoint_id`. Preserves delivery/attempt audit logs, frees the 3-endpoint slot immediately, excludes the endpoint from future fan-outs, and lets the v0.2 dispatcher transition any lingering `PENDING` deliveries to `SKIPPED`. Soft-deleted endpoints return `404` on subsequent `GET`/`PATCH`/`DELETE`.
+* **OQ-6 — Response Body Exposure (Full-Read SSRF Defense):** In demo mode, `responseBody` is only returned for built-in internal demo receivers. Should authenticated self-hosted API calls (`GET .../deliveries`) also omit `responseBody` by default (opt-in flag or DB-only) so that an allowlist misconfiguration never becomes a full-read SSRF?
 
 ## Changelog
+* **2026-12-01:** Added §3 Domain Model (5-entity Mermaid `erDiagram`, column/immutability specs, cardinality & soft-delete policy resolving OQ-5, `TEXT[]` filter_types decision, uniqueness constraints and query-mapped indexes).
+* **2026-12-01:** Fixed fail-open demo auth (explicit `ILETKA_DEMO_MODE=true` + fail-fast startup + per-endpoint policy), specified `X-Event-Type` header for raw payload preservation, corrected v0.1 idempotency story, restricted `responseBody` exposure and added OQ-6.
 * **2026-12-01:** Restructured scope decisions, added What If section (including concurrent endpoint cap), added §2 Actors & User Stories, resolved OQ-1 and OQ-2, aligned §5 API contract.
