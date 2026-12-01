@@ -166,6 +166,7 @@ erDiagram
         text id PK "att_<uuidv7>"
         text delivery_id FK "NOT NULL, immutable"
         smallint attempt_number "NOT NULL, >= 1, immutable"
+        text target_url "NOT NULL, URL snapshot at attempt time, immutable"
         smallint http_status "NULL if network/timeout error, immutable"
         text error_code "NULL on 2xx (TIMEOUT|REDIRECT|HTTP_ERROR|NETWORK_ERROR|SSRF_BLOCKED), immutable"
         text response_body "NULL, truncated <= 4 KB, immutable"
@@ -204,6 +205,7 @@ erDiagram
 | **`delivery_attempt`** | `id` | `TEXT` (PK) | No | **Entire row immutable** | `att_<uuidv7>`. Append-only audit log. |
 | | `delivery_id` | `TEXT` (FK → `delivery.id`) | No | No | Parent delivery. |
 | | `attempt_number` | `SMALLINT` | No | No | `CHECK (attempt_number >= 1)`. Always `1` in v0.1; increments in v0.2 retries/redelivery. |
+| | `target_url` | `TEXT` | No | No | Immutable snapshot of `endpoint.url` used for this attempt (preserves audit accuracy if the endpoint URL is later updated via `PATCH`). |
 | | `http_status` | `SMALLINT` | Yes | No | Response HTTP status code (`NULL` if connection failed, timed out, or blocked by SSRF check). |
 | | `error_code` | `VARCHAR(32)` | Yes | No | `NULL` on `2xx`; otherwise `TIMEOUT`, `REDIRECT`, `HTTP_ERROR`, `NETWORK_ERROR`, or `SSRF_BLOCKED`. |
 | | `response_body` | `TEXT` | Yes | No | First ≤ 4 KB of subscriber response body (`NULL` if no response received). |
@@ -355,6 +357,7 @@ stateDiagram-v2
 * **OQ-6 — Response Body Exposure (Full-Read SSRF Defense):** In demo mode, `responseBody` is only returned for built-in internal demo receivers. Should authenticated self-hosted API calls (`GET .../deliveries`) also omit `responseBody` by default (opt-in flag or DB-only) so that an allowlist misconfiguration never becomes a full-read SSRF?
 
 ## Changelog
+* **2026-12-01:** Added immutable `target_url` snapshot column to `delivery_attempt` (§3).
 * **2026-12-01:** Expanded §4 Delivery State Machine (`stateDiagram-v2`, transition table with `v0.1` vs `(v0.2)` markers, direct `SKIPPED` rationale, terminal/forbidden transition guards, and post-HTTP DB failure scenario in §4 and §6).
 * **2026-12-01:** Added §3 Domain Model (5-entity Mermaid `erDiagram`, column/immutability specs, cardinality & soft-delete policy resolving OQ-5, `TEXT[]` filter_types decision, uniqueness constraints and query-mapped indexes).
 * **2026-12-01:** Fixed fail-open demo auth (explicit `ILETKA_DEMO_MODE=true` + fail-fast startup + per-endpoint policy), specified `X-Event-Type` header for raw payload preservation, corrected v0.1 idempotency story, restricted `responseBody` exposure and added OQ-6.
