@@ -38,7 +38,7 @@
 * **Manual Redelivery (F7):** Deferred to v0.2.
 * **Automatic Endpoint Disabling (F9):** Deferred to v0.3 (circuit breaker). Manual toggling is supported.
 * **Ordering Guarantees (F10):** Deferred to v0.5 (explicitly documented as non-guaranteed).
-* **Secret Rotation (F11):** Deferred to later versions.
+* **Signing Secret Rotation (F11):** Deferred to later versions.
 * **Public hosted demo:** Deferred to v0.2. An internet-facing, unauthenticated demo requires rate limiting, quotas and trusted client-IP handling; v0.1 ships a local demo instead (§8.3).
 * **Per-application keys / tenant isolation:** Deferred to later versions (§1.3).
 * **Fair scheduling / per-application worker isolation:** Deferred to v0.2–v0.3.
@@ -599,10 +599,10 @@ Deadline 2026-12-20: 15 development days + 3 buffer days.
 |---|---|
 | 1–2 | Project skeleton, PostgreSQL schema, API key filter (current key only, fail-closed), central error mapping (`@RestControllerAdvice`). |
 | 3–4 | Application & Endpoint CRUD, 3-endpoint cap, soft delete. |
-| 5–7 | Streaming body read, 256 KB limit, strict UTF-8, `JsonFactory` validation, `BYTEA` storage, fan-out (`eventTypes` matching, `deleted_at IS NULL`, direct `SKIPPED`). |
+| 5–7 | Streaming body read, 256 KB limit, strict UTF-8, `JsonFactory` validation, `BYTEA` storage, fan-out (`eventTypes` matching, `deleted_at IS NULL`, direct `SKIPPED`); last: 2 GB streamed-body test. |
 | 8 | `GET .../deliveries` and its `404` tests. |
-| 9–11 | OkHttp client, custom `Dns`, URL canonicalization, SSRF policy and tests. |
-| 12–14 | Async dispatch, executor, semaphore, shutdown ordering, abandonment sweeper and tests. |
+| 9–11 | OkHttp client, custom `Dns`, URL canonicalization, SSRF policy and tests; last: NAT64/6to4 extraction. |
+| 12–14 | Async dispatch, executor, semaphore, shutdown ordering, abandonment sweeper and tests; last: shutdown-ordering test. |
 | 15 | Local demo: Docker Compose, Python `demo-receiver` stub, seed script, README. API key rotation (`ILETKA_API_KEY_PREVIOUS`, §6.1). |
 | 16–18 | Buffer: integration tests and unexpected issues. |
 
@@ -645,6 +645,7 @@ Decided in advance, so that a slip is handled by a rule instead of a judgment ca
 * Fail-closed API key startup (§6.1): otherwise a missing key means an open API.
 
 ## Changelog
+* **2026-12-02:** §12 rows 5–7, 9–11 and 12–14 now name their cut item as the block's last task; F11 renamed to "Signing Secret Rotation" to separate it from API key rotation (§6.1).
 * **2026-12-02:** Added the v0.1 cut line (§12.1): block checkpoints, cut order, never-cut list. API key rotation moved from days 1–2 to day 15 so that it can still be cut.
 * **2026-12-02:** Applied the v0.1 design review:
   * Dropped the public unauthenticated demo (`ILETKA_DEMO_MODE`, `app_demo`, `is_demo_receiver`, nightly reset) in favor of a local Docker Compose demo (§2.3, §8.3).
