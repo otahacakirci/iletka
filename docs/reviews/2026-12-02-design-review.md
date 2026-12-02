@@ -1,0 +1,14 @@
+# Design Review — 2026-12-02
+
+İncelenen: `docs/DESIGN.md` v0.1 (`a5846f2`). Kararların işlendiği commit: `dcb506c`. Bölüm numaraları güncel DESIGN.md'ye göredir (açık sorular artık §11).
+
+- **#1 KRİTİK — Herkese açık demoda kimliksiz ve rate limit'siz ingest, yanlış "~21 s" sınırı:** Kabul — herkese açık demo v0.2'ye ertelendi (§1.2), yerine yerel demo geldi (§2.3, §8.3); çağrı başına 7 s `callTimeout` eklendi ve DNS'in bu sınıra dahil olmadığı §1.3'e yazıldı; §10'daki flood satırı silindi.
+- **#2 KRİTİK — SSRF politikasında çelişki (host allowlist / özel IP / demo istisnası), PATCH ile responseBody garantisinin delinmesi:** Kabul — §7'de tek politika: tehdit modeli, `https:443`, tam host eşleşmesi, teslim anında deny list ve IP sabitleme, IP literal reddi, `NO_PROXY`, yalnızca `local-demo` profilinde `demo-receiver:8081` istisnası; `is_demo_receiver` kaldırıldı, OQ-6 kapatıldı.
+- **#3 YÜKSEK — Senkron ingest göndericinin retry'larını tetikliyor, "immediately" ile çelişiyor (PENDING'de takılan teslimat bulgusu da dahil):** Kabul — uygulama içi async dispatch ve anında `202` (§5), `ABANDONED` durumu ve dakikalık temizleyici (§4, §5.5), shutdown süre bütçesi (§5.4), tek instance kısıtı (§1.3); dispatch anında endpoint'in yeniden kontrol edilip edilmeyeceği OQ-7 olarak açıldı.
+- **#4 YÜKSEK — Ham payload gerekçesi yanlış, 413 hiçbir katmanda uygulanmıyor, giden istekte `Content-Type` yok:** Kabul — payload `BYTEA` / `byte[]` (§3.1) ve gerekçe düzeltildi (§1.1 F3); akışla okuma, 256 KB sayacı, katı UTF-8 ve akışla JSON doğrulaması (§5.1); giden `Content-Type: application/json` (§6.6).
+- **#5 KRİTİK — Kapsam 18 güne ve temel Spring bilgisine sığmıyor:** Kabul — herkese açık demo kesildi, yerel Docker Compose demosu eklendi (§8.3); GIN notu ve kod seviyesindeki durum makinesi katmanı çıkarıldı; 15 + 3 günlük teslim planı eklendi (§12).
+- **#6 YÜKSEK — 4 KB kesme uygulanmıyor; abone iletka'yı OOM'a sokabilir, bozuk yanıt başarılı teslimatı ABANDONED yapabilir:** Kabul — `readNBytes(4097)` ile okuma ve aşımda `cancel` (§7.5), byte uzunluğu kısıtı olmayan kayıplı önizleme (§3.1), OOM ve bozuk yanıt testleri (§10).
+- **#7 ORTA — İki ayrı URL parser'ı, kanonik olmayan URL'ler, gereğinden güçlü kilit:** Kabul — tek parser `HttpUrl` ve kanonik form (§7.1), allowlist'in açılışta normalize edilmesi (§7.2), `FOR NO KEY UPDATE` ve kilitten sonra ayrı bir sayım ifadesi (§3.2).
+- **#8 DÜŞÜK — Tek global key, App'in güvenlik sınırı olmaması, rotasyon kesintisi:** Kabul — "App sınır değildir" cümlesi (§1.3), `ILETKA_API_KEY_PREVIOUS`, SHA-256 + `MessageDigest.isEqual`, eşleşen key'in loglanması, actuator'da yalnızca `health` (§6.1), sessiz kaybı görünür kılan `deliveryCount` (§6.5).
+
+Ret edilen bulgu yok. OQ'ya bütünüyle taşınan bulgu yok; #3'ten yalnızca OQ-7 alt sorusu doğdu. Gece reset bulgusu, herkese açık demo kesildiği için incelemeye girmeden düştü.
