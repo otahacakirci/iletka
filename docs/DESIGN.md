@@ -597,16 +597,55 @@ Deadline 2026-12-20: 15 development days + 3 buffer days.
 
 | Days | Work |
 |---|---|
-| 1–2 | Project skeleton, PostgreSQL schema, API key filter, central error mapping (`@RestControllerAdvice`). |
+| 1–2 | Project skeleton, PostgreSQL schema, API key filter (current key only, fail-closed), central error mapping (`@RestControllerAdvice`). |
 | 3–4 | Application & Endpoint CRUD, 3-endpoint cap, soft delete. |
 | 5–7 | Streaming body read, 256 KB limit, strict UTF-8, `JsonFactory` validation, `BYTEA` storage, fan-out (`eventTypes` matching, `deleted_at IS NULL`, direct `SKIPPED`). |
 | 8 | `GET .../deliveries` and its `404` tests. |
 | 9–11 | OkHttp client, custom `Dns`, URL canonicalization, SSRF policy and tests. |
 | 12–14 | Async dispatch, executor, semaphore, shutdown ordering, abandonment sweeper and tests. |
-| 15 | Local demo: Docker Compose, Python `demo-receiver` stub, seed script, README. |
+| 15 | Local demo: Docker Compose, Python `demo-receiver` stub, seed script, README. API key rotation (`ILETKA_API_KEY_PREVIOUS`, §6.1). |
 | 16–18 | Buffer: integration tests and unexpected issues. |
 
+### 12.1 Cut Line
+
+Decided in advance, so that a slip is handled by a rule instead of a judgment call under deadline pressure.
+
+**Checkpoints.** At the end of each block, check its exit criterion. Done means merged with its tests passing; code without passing tests is not done.
+
+| End of day | Done means |
+|---|---|
+| 4 | Application & Endpoint CRUD, 3-endpoint cap (including the concurrent test), soft delete. |
+| 8 | Ingest pipeline and `GET .../deliveries` with its `404` tests. |
+| 11 | URL canonicalization, custom `Dns`, SSRF policy and its tests. |
+| 14 | Async dispatch and the abandonment sweeper with their tests. |
+
+**Trigger.** If a checkpoint is missed, estimate the unfinished work of that block in half-days; that is the slip. Cut not-yet-built items from the top of the list below until their estimates cover the slip. The 3 buffer days are not spent on slips found at a checkpoint: they are reserved for integration problems, which surface at the end.
+
+**Rules.**
+
+* Each cut item is the last task of its block, and API key rotation is built on day 15, so cutting an item still saves time when a checkpoint is missed. An item that is already built is kept (cutting it saves nothing); continue with the next one.
+* A cut item moves to v0.2 (§1.2). The DESIGN.md sections named for it are updated before the code.
+* If the whole list does not cover the slip, the next decision is the deadline, or a scope cut recorded in DESIGN.md as a design change. Never an item from *Never cut*.
+
+**Cut order** (least valuable first; estimates cover code and tests, ≈ 2.5 days in total):
+
+1. **API key rotation (`ILETKA_API_KEY_PREVIOUS`)**, ~0.5 day. One developer and one sender: changing the key is a coordinated restart with a short `401` window for that sender, not a migration across teams. Cutting it also removes a second key path from the auth filter. Fail-closed startup and constant-time comparison stay. *Update:* §1.1, §6.1, §10.
+2. **NAT64 / 6to4 embedded-IPv4 extraction**, ~0.5 day. Fallback: add `64:ff9b::/96` and `2002::/16` to the IPv6 deny list and block them outright; the IPv4-mapped conversion stays. Only dropping the extraction would let `64:ff9b::7f00:1` through as a public address, so the fallback is required, not optional. Cost: receivers reachable only through NAT64 (IPv6-only hosts behind DNS64) are blocked, which is not a v0.1 deployment target; 6to4 is deprecated (RFC 7526). *Update:* §7.3.
+3. **2 GB streamed-body test**, ~0.5 day. Keep the 300 KB chunked `413` test: it runs the same counting read loop that stops at byte 262,145. The 2 GB test only adds proof that memory stays bounded, and most of its cost is test infrastructure (a streaming client, a constrained heap). Without it, bounded memory rests on the §9 guardrail (no `@RequestBody`, no `readAllBytes()`) and on the reverse proxy body limit in non-local deployments (§8.2). *Update:* §10.
+4. **Shutdown-ordering test**, ~1 day. Keep the configuration (`@DependsOn("dataSource")` and the §5.4 timeouts); drop the test that sends `SIGTERM` with 20 in-flight tasks. Ranked last because a wrong order fails silently on every deploy. Its failure mode is still safe: result writes fail and the deliveries end `ABANDONED` with no attempt row. The outcome is lost, but nothing is recorded wrongly or re-sent. *Update:* §5.4, §10.
+
+**Never cut**, neither the behavior nor its core test (under pressure the test is what gets dropped first, and an untested control is an assumption):
+
+* SSRF deny list, delivery-time validation and IP pinning (§7.3): the only defense against DNS rebinding to loopback, the Docker network or cloud metadata.
+* OkHttp hardening: no redirects, no connection retries, no proxy (§7.4). A followed redirect bypasses the allowlist; a silent retry breaks at-most-once.
+* 256 KB ingest limit, enforced while streaming (§5.1): bounded memory on the ingest path.
+* 4096-byte response read (§7.5): otherwise a hostile subscriber can exhaust memory.
+* Conditional status `UPDATE ... WHERE status = 'PENDING'` (§4.2): otherwise a late worker overwrites `ABANDONED` and the delivery log is wrong.
+* `ABANDONED` sweeper (§5.5): otherwise a crash leaves deliveries `PENDING` forever.
+* Fail-closed API key startup (§6.1): otherwise a missing key means an open API.
+
 ## Changelog
+* **2026-12-02:** Added the v0.1 cut line (§12.1): block checkpoints, cut order, never-cut list. API key rotation moved from days 1–2 to day 15 so that it can still be cut.
 * **2026-12-02:** Applied the v0.1 design review:
   * Dropped the public unauthenticated demo (`ILETKA_DEMO_MODE`, `app_demo`, `is_demo_receiver`, nightly reset) in favor of a local Docker Compose demo (§2.3, §8.3).
   * Replaced synchronous delivery with in-process async dispatch; added `ABANDONED` status, abandonment sweeper and shutdown budget (§4, §5).
